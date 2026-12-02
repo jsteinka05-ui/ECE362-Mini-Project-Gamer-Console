@@ -90,5 +90,6 @@ typedef struct {
 } Picture;
 
 void LCD_DrawPicture(u16 x0, u16 y0, const Picture *pic);
+uint8_t lcd_glyph_row_8x16(char character, int row);
 
 #endif

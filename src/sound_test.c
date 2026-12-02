@@ -1,6 +1,6 @@
 /* Standalone test for the PWM sound effects.
  * Built only by the [env:sound_test] PlatformIO environment, so it never
- * clashes with main.c / adc_aim.c (each has its own main()).
+ * clashes with the game's main.c entry point.
  *
  * Interrupt sources that trigger sounds here:
  *   - Button A (GPIO20) falling edge -> play the NEXT sound in the list
@@ -15,8 +15,8 @@
 #include "pico/stdlib.h"
 #include "sound.h"
 
-#define BTN_A 20
-#define BTN_B 17
+#define BTN_A BOARD_SELECT_PIN
+#define BTN_B BOARD_PAUSE_PIN
 
 #ifndef AUTO_DEMO
 #define AUTO_DEMO 1

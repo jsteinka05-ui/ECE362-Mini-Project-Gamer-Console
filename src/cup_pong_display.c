@@ -1,497 +1,430 @@
-#include "cup_pong_display.h"
+#include "cup_pong_render.h"
+#include "basketball_sprite.h"
 #include "lcd.h"
 #include "lcd_dma.h"
 #include "pico/stdlib.h"
-#include <stdint.h>
-#include <stdio.h>
+
+#include <stdlib.h>
 #include <string.h>
 
-// RGB565 colors
-#define TABLE_GREEN 0x1368
-#define TABLE_LINE  0x8E76
-#define CUP_RED     0xD145
-#define CUP_DARK    0x7800
-#define CUP_RIM     0xFFDF
-#define CUP_INSIDE  0x5004
-#define SHADOW      0x0843
-#define METER_GRAY  0x3186
-#define SWEET_GREEN 0x07E0
+#define SINK_FRAMES 5
+#define MISS_FADE_FRAMES 7
+#define SCORE_PAUSE_FRAMES 16
+#define CUP_LIFT_HEIGHT 33
+#define CUP_LIFT_FRAMES 13
+#define CUP_SETTLE_FRAMES 7
+#define CUP_HOLD_FRAMES 8
+#define CUP_PULL_FRAMES 13
+#define CUP_EXIT_FRAMES 11
+#define CUP_ANIMATION_FRAMES (CUP_LIFT_FRAMES + CUP_SETTLE_FRAMES + CUP_HOLD_FRAMES + CUP_PULL_FRAMES + CUP_EXIT_FRAMES)
+#define RERACK_FRAMES 18
+#define RERACK_MAX_CUPS 6
 
-#define BALL_START_X 108
-#define BALL_START_Y 281
-#define BALL_RADIUS 7
-#define ARC_HEIGHT 74
-#define FLIGHT_FRAMES 30
-#define PATCH_SIDE 48
-#define METER_TOP 76
-#define METER_BOTTOM 256
+static cup_pong_shot_t shot;
+static unsigned last_frame;
+static unsigned miss_fade_start;
+static uint64_t launch_us;
+static const rect_t meter = {55, 299, 185, 310};
 
-// Cached background and small DMA transfer buffer
-static uint16_t background[SCREEN_WIDTH * SCREEN_HEIGHT];
-static uint16_t patch[PATCH_SIDE * PATCH_SIDE];
-
-// Cup positions: single front cup, then rows of 2, 3, and 4
-static const int cup_x[TOTAL_CUPS] = {
-    108, 88, 128, 69, 108, 147, 49, 88, 127, 166
-};
-
-static const int cup_y[TOTAL_CUPS] = {
-    171, 140, 140, 110, 110, 110, 83, 83, 83, 83
-};
-
-static uint8_t cup_alive[TOTAL_CUPS];
-static int cups_left = TOTAL_CUPS;
-static int shots_taken = 0;
-
-static int aim_x = 108;
-static int aim_y = 171;
-static int aim_visible = 1;
-static int power_level = 50;
-
-static int ball_x = BALL_START_X;
-static int ball_y = BALL_START_Y;
-static int ball_radius = BALL_RADIUS;
-static int ball_visible = 1;
-
-typedef struct {
-    int x;
-    int y;
-    int r;
-} ball_frame_t;
-
-static int clamp_value(int value, int lo, int hi) {
-    if (value < lo) return lo;
-    if (value > hi) return hi;
-    return value;
-}
-
-static int cup_radius(int index) {
-    if (index == 0) return 13;
-    if (index <= 2) return 11;
-    if (index <= 5) return 10;
-    return 9;
-}
-
-static void bg_pixel(int x, int y, uint16_t color) {
-    if (x < 0 || x >= SCREEN_WIDTH || y < 0 || y >= SCREEN_HEIGHT) return;
-    background[y * SCREEN_WIDTH + x] = color;
-}
-
-static void bg_span(int x1, int x2, int y, uint16_t color) {
-    if (y < 0 || y >= SCREEN_HEIGHT) return;
-
-    x1 = clamp_value(x1, 0, SCREEN_WIDTH - 1);
-    x2 = clamp_value(x2, 0, SCREEN_WIDTH - 1);
-
-    for (int x = x1; x <= x2; x++) {
-        bg_pixel(x, y, color);
-    }
-}
-
-static void bg_ellipse(int cx, int cy, int rx, int ry, uint16_t color) {
-    if (rx <= 0 || ry <= 0) return;
-
-    for (int dy = -ry; dy <= ry; dy++) {
-        for (int dx = -rx; dx <= rx; dx++) {
-            if (dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry) {
-                bg_pixel(cx + dx, cy + dy, color);
-            }
+static void paint_meter(int first, int last) {
+    const int start = meter.x0 + 2, end = meter.x1 - 2;
+    int cursor = start + display.power * (end - start) / 100;
+    rect_t clip = {first, meter.y0, last, meter.y1};
+    cup_pong_bg_fill(clip, INK);
+    for (int x = max_int(first, start); x <= min_int(last, end); ++x) {
+        int percent = (x - start) * 100 / (end - start);
+        uint16_t color = RGB(125, 138, 122);
+        if (percent >= 45 && percent <= 55) color = RGB(102, 186, 127);
+        for (int y = meter.y0 + 3; y <= meter.y0 + 7; ++y) {
+            cup_pong_bg_span(clip, x, x, y, color);
         }
     }
-}
-
-// Draw a perspective cup onto the static background
-static void draw_cup_into_background(int i) {
-    if (!cup_alive[i]) return;
-
-    int x = cup_x[i];
-    int y = cup_y[i];
-    int r = cup_radius(i);
-    int half_height = r / 2;
-
-    // Shadow
-    bg_ellipse(x + 2, y + 19, r - 2, 4, SHADOW);
-
-    // Tapered red cup body
-    for (int row = 0; row <= 18; row++) {
-        int side = r - (row * 3 / 18);
-        bg_span(x - side, x + side, y + row, CUP_RED);
-        bg_pixel(x + side, y + row, CUP_DARK);
-        bg_pixel(x - side + 2, y + row, CUP_RIM);
-    }
-
-    // Elliptical top rim and dark cup opening
-    bg_ellipse(x, y, r, half_height, CUP_RIM);
-    bg_ellipse(x, y, r - 3, half_height - 2, CUP_INSIDE);
-    bg_pixel(x - r / 2, y - half_height / 2, WHITE);
-}
-
-static void rebuild_background(void) {
-    memset(background, 0, sizeof(background));
-
-    // Perspective table: narrow at the top, wide at the bottom
-    for (int y = 52; y <= 304; y++) {
-        int left = 39 + (12 - 39) * (y - 52) / (304 - 52);
-        int right = 176 + (196 - 176) * (y - 52) / (304 - 52);
-
-        bg_span(left, right, y, TABLE_GREEN);
-
-        if (y == 110 || y == 168 || y == 250) {
-            bg_span(left, right, y, TABLE_LINE);
-        }
-
-        bg_pixel(left, y, WHITE);
-        bg_pixel(right, y, WHITE);
-
-        if (y >= 184 && y <= 301) {
-            bg_pixel(108, y, TABLE_LINE);
-        }
-    }
-
-    bg_span(39, 176, 52, WHITE);
-    bg_span(12, 196, 304, WHITE);
-
-    // Draw rear cups before front cups
-    for (int i = TOTAL_CUPS - 1; i >= 0; i--) {
-        draw_cup_into_background(i);
-    }
-
-    // Static power-meter track
-    for (int y = METER_TOP; y <= METER_BOTTOM; y++) {
-        bg_span(212, 227, y, METER_GRAY);
-
-        uint16_t band = (y >= 157 && y <= 175) ? SWEET_GREEN : RED;
-        bg_span(215, 224, y, band);
-
-        bg_pixel(212, y, WHITE);
-        bg_pixel(227, y, WHITE);
-    }
-
-    bg_span(212, 227, METER_TOP, WHITE);
-    bg_span(212, 227, METER_BOTTOM, WHITE);
-}
-
-// Write a pixel into the small DMA patch buffer
-static void tile_pixel(int x, int y, int x0, int y0, int width, int height, uint16_t color) {
-    if (x < x0 || y < y0 || x >= x0 + width || y >= y0 + height) return;
-    patch[(y - y0) * width + (x - x0)] = color;
-}
-
-static void tile_circle(int cx, int cy, int radius, int x0, int y0, int width, int height, uint16_t color) {
-    for (int dy = -radius; dy <= radius; dy++) {
-        for (int dx = -radius; dx <= radius; dx++) {
-            if (dx * dx + dy * dy <= radius * radius) {
-                tile_pixel(cx + dx, cy + dy, x0, y0, width, height, color);
-            }
-        }
+    for (int y = meter.y0 + 1; y < meter.y1; ++y) {
+        cup_pong_bg_span(clip, cursor - 1, cursor + 1, y, GOLD);
     }
 }
 
-// Paint moving items over the saved background
-static void paint_overlays(int x0, int y0, int width, int height) {
-    if (aim_visible) {
-        for (int d = -7; d <= 7; d++) {
-            tile_pixel(aim_x + d, aim_y, x0, y0, width, height, YELLOW);
-            tile_pixel(aim_x, aim_y + d, x0, y0, width, height, YELLOW);
-        }
-    }
-
-    // Current power-meter indicator
-    int indicator_y = METER_BOTTOM - power_level * 180 / 100;
-
-    for (int y = indicator_y - 2; y <= indicator_y + 2; y++) {
-        for (int x = 207; x <= 233; x++) {
-            tile_pixel(x, y, x0, y0, width, height, YELLOW);
-        }
-    }
-
-    // Moving ball
-    if (ball_visible) {
-        tile_circle(ball_x + 1, ball_y + 2, ball_radius, x0, y0, width, height, SHADOW);
-        tile_circle(ball_x, ball_y, ball_radius, x0, y0, width, height, WHITE);
-        tile_circle(ball_x - 2, ball_y - 2, ball_radius / 3, x0, y0, width, height, TABLE_LINE);
-    }
-}
-
-// Redraw only small changed rectangles using SPI DMA
-static void present_rect(int x1, int y1, int x2, int y2) {
-    x1 = clamp_value(x1, 0, SCREEN_WIDTH - 1);
-    x2 = clamp_value(x2, 0, SCREEN_WIDTH - 1);
-    y1 = clamp_value(y1, 0, SCREEN_HEIGHT - 1);
-    y2 = clamp_value(y2, 0, SCREEN_HEIGHT - 1);
-
-    if (x2 < x1 || y2 < y1) return;
-
-    for (int top = y1; top <= y2; top += PATCH_SIDE) {
-        for (int left = x1; left <= x2; left += PATCH_SIDE) {
-            int width = x2 - left + 1;
-            int height = y2 - top + 1;
-
-            if (width > PATCH_SIDE) width = PATCH_SIDE;
-            if (height > PATCH_SIDE) height = PATCH_SIDE;
-
-            // Copy background pixels into contiguous transfer buffer
-            for (int row = 0; row < height; row++) {
-                memcpy(
-                    &patch[row * width],
-                    &background[(top + row) * SCREEN_WIDTH + left],
-                    (size_t)width * sizeof(uint16_t)
-                );
-            }
-
-            paint_overlays(left, top, width, height);
-
-            lcd_dma_blit(left, top, width, height, patch);
-        }
-    }
-}
-
-// Erase the old ball and draw its new position
-static void update_ball(int new_x, int new_y, int new_radius) {
-    int x1 = ball_x - BALL_RADIUS - 4;
-    int y1 = ball_y - BALL_RADIUS - 4;
-    int x2 = ball_x + BALL_RADIUS + 4;
-    int y2 = ball_y + BALL_RADIUS + 4;
-
-    if (new_x - BALL_RADIUS - 4 < x1) x1 = new_x - BALL_RADIUS - 4;
-    if (new_y - BALL_RADIUS - 4 < y1) y1 = new_y - BALL_RADIUS - 4;
-    if (new_x + BALL_RADIUS + 4 > x2) x2 = new_x + BALL_RADIUS + 4;
-    if (new_y + BALL_RADIUS + 4 > y2) y2 = new_y + BALL_RADIUS + 4;
-
-    ball_x = new_x;
-    ball_y = new_y;
-    ball_radius = new_radius;
-    ball_visible = 1;
-
-    present_rect(x1, y1, x2, y2);
-}
-
-static void draw_score(void) {
-    char text[22];
-
-    LCD_DrawFillRectangle(0, 0, 239, 29, BLACK);
-
-    snprintf(text, sizeof(text), "CUPS:%d", cups_left);
-    LCD_DrawString(5, 7, WHITE, BLACK, text, 12, 0);
-
-    snprintf(text, sizeof(text), "SHOTS:%d", shots_taken);
-    LCD_DrawString(131, 7, WHITE, BLACK, text, 12, 0);
-}
-
-static void show_message(const char *text) {
-    LCD_DrawFillRectangle(4, 30, 201, 49, BLACK);
-
-    if (text != NULL) {
-        LCD_DrawString(18, 33, YELLOW, BLACK, text, 12, 0);
-    }
-}
-
-// Reset all game objects
 void cup_pong_display_init(void) {
-    for (int i = 0; i < TOTAL_CUPS; i++) {
-        cup_alive[i] = 1;
-    }
-
-    cups_left = TOTAL_CUPS;
-    shots_taken = 0;
-
-    aim_x = 108;
-    aim_y = 171;
-    aim_visible = 1;
-    power_level = 50;
-
-    ball_x = BALL_START_X;
-    ball_y = BALL_START_Y;
-    ball_radius = BALL_RADIUS;
-    ball_visible = 1;
-
-    rebuild_background();
-
-    // The only full-screen transfer during a round
-    lcd_dma_blit(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, background);
-
-    draw_score();
-    show_message(NULL);
-    LCD_DrawString(208, 48, WHITE, BLACK, "PWR", 12, 0);
-
-    present_rect(aim_x - 9, aim_y - 9, aim_x + 9, aim_y + 9);
-    present_rect(ball_x - 12, ball_y - 12, ball_x + 12, ball_y + 12);
-    present_rect(205, 158, 235, 175);
+    cup_pong_prepare_theme();
+    display.show_arrow = false;
+    display.ball = (ball_t){0};
+    display.cup_lifting = false;
+    display.rack = FULL_RACK;
+    display.blue_rack = false;
+    display.aim_x = CUP_PONG_AIM_X;
+    display.aim_y = CUP_PONG_AIM_Y;
+    display.power = 0;
+    display.meter_visible = false;
+    display.displayed_seconds = display.displayed_score = (unsigned)-1;
+    cup_pong_paint_table(screen);
+    cup_pong_show_scene();
 }
 
-// Move the crosshair without clearing the whole LCD
-void cup_pong_display_aim(int x, int y) {
-    int new_x = clamp_value(x, 35, 175);
-    int new_y = clamp_value(y, 73, 176);
-
-    if (new_x == aim_x && new_y == aim_y) return;
-
-    int old_x = aim_x;
-    int old_y = aim_y;
-
-    aim_x = new_x;
-    aim_y = new_y;
-
-    int left = old_x < new_x ? old_x - 9 : new_x - 9;
-    int top = old_y < new_y ? old_y - 9 : new_y - 9;
-    int right = old_x > new_x ? old_x + 9 : new_x + 9;
-    int bottom = old_y > new_y ? old_y + 9 : new_y + 9;
-
-    present_rect(left, top, right, bottom);
+void cup_pong_display_set_rack(unsigned mask, bool blue) {
+    mask &= FULL_RACK;
+    if (display.rack == mask && display.blue_rack == blue) return;
+    bool court_flipped = display.theme->basketball && display.blue_rack != blue;
+    display.rack = mask;
+    display.blue_rack = blue;
+    rect_t rack_region = cup_pong_cup_bounds(cups[0]);
+    for (int i = 1; i < TOTAL_CUPS; ++i) {
+        rack_region = enclosing(rack_region, cup_pong_cup_bounds(cups[i]));
+    }
+    if (court_flipped) rack_region = screen;
+    cup_pong_paint_table(rack_region);
+    cup_pong_present(rack_region);
 }
 
-// Update only the old and new power indicator positions
-void cup_pong_display_set_power(int power) {
-    int new_power = clamp_value(power, 0, 100);
-
-    if (new_power == power_level) return;
-
-    int old_y = METER_BOTTOM - power_level * 180 / 100;
-
-    power_level = new_power;
-
-    int new_y = METER_BOTTOM - power_level * 180 / 100;
-
-    present_rect(205, old_y - 3, 235, old_y + 3);
-    present_rect(205, new_y - 3, 235, new_y + 3);
+static int rack_slot_count(unsigned mask, int slots[TOTAL_CUPS]) {
+    int count = 0;
+    for (int i = 0; i < TOTAL_CUPS; ++i) {
+        if (mask & (1u << i)) slots[count++] = i;
+    }
+    return count;
 }
 
-// Precompute and animate a curved shot
-int cup_pong_display_throw(void) {
-    int landing_x = aim_x;
-    int landing_y = aim_y;
-
-    // Power controls whether ball falls short or overshoots
-    if (power_level < 45) {
-        landing_y += (45 - power_level) * 3;
+void cup_pong_display_slide_rack(unsigned mask) {
+    if (mask == display.rack) return;
+    int sources[TOTAL_CUPS], targets[TOTAL_CUPS];
+    int count = rack_slot_count(display.rack & ~mask, sources);
+    int target_count = rack_slot_count(mask & ~display.rack, targets);
+    if (count != target_count || count > RERACK_MAX_CUPS) {
+        cup_pong_display_set_rack(mask, display.blue_rack);
+        return;
     }
 
-    if (power_level > 55) {
-        landing_y -= (power_level - 55) * 3;
-    }
-
-    landing_y = clamp_value(landing_y, 60, 294);
-
-    // Hide aim during the throw
-    int old_aim_x = aim_x;
-    int old_aim_y = aim_y;
-
-    aim_visible = 0;
-    present_rect(old_aim_x - 9, old_aim_y - 9, old_aim_x + 9, old_aim_y + 9);
-    show_message(NULL);
-
-    // Preset the entire parabolic flight before rendering
-    ball_frame_t flight[FLIGHT_FRAMES + 1];
-
-    for (int step = 0; step <= FLIGHT_FRAMES; step++) {
-        int ground_x = BALL_START_X + (landing_x - BALL_START_X) * step / FLIGHT_FRAMES;
-        int ground_y = BALL_START_Y + (landing_y - BALL_START_Y) * step / FLIGHT_FRAMES;
-
-        int rise = 4 * ARC_HEIGHT * step * (FLIGHT_FRAMES - step) / (FLIGHT_FRAMES * FLIGHT_FRAMES);
-
-        flight[step].x = ground_x;
-        flight[step].y = ground_y - rise;
-        flight[step].r = BALL_RADIUS - 3 * step / FLIGHT_FRAMES;
-    }
-
-    // Stream only the small changing ball region each frame
-    for (int step = 1; step <= FLIGHT_FRAMES; step++) {
-        update_ball(flight[step].x, flight[step].y, flight[step].r);
-        sleep_ms(22);
-    }
-
-    shots_taken++;
-
-    int hit_index = -1;
-
-    // Hit test: power must be in the sweet spot
-    if (power_level >= 45 && power_level <= 55) {
-        for (int i = 0; i < TOTAL_CUPS; i++) {
-            if (!cup_alive[i]) continue;
-
-            int dx = landing_x - cup_x[i];
-            int dy = landing_y - cup_y[i];
-            int r = cup_radius(i) - 3;
-
-            if (dx * dx + dy * dy <= r * r) {
-                hit_index = i;
-                break;
+    // Match the open slots with the shortest combined travel. Cups already
+    // sitting in the new formation keep their positions.
+    int cost[1 << RERACK_MAX_CUPS] = {0};
+    uint8_t route[1 << RERACK_MAX_CUPS];
+    int full = (1 << count) - 1;
+    for (int used = full - 1; used >= 0; --used) {
+        int i = __builtin_popcount((unsigned)used);
+        cost[used] = INT32_MAX;
+        for (int next = 0; next < count; ++next) {
+            int bit = 1 << next;
+            if (used & bit) continue;
+            int dx = cups[sources[i]].x - cups[targets[next]].x;
+            int dy = cups[sources[i]].y - cups[targets[next]].y;
+            int distance = dx * dx + 4 * dy * dy + cost[used | bit];
+            if (distance < cost[used]) {
+                cost[used] = distance;
+                route[used] = next;
             }
         }
     }
 
-    if (hit_index >= 0) {
-        // Ball sinks into the cup
-        for (int r = 3; r >= 1; r--) {
-            update_ball(landing_x, landing_y + (4 - r), r);
-            sleep_ms(65);
+    cup_t destinations[RERACK_MAX_CUPS];
+    for (int i = 0, used = 0; i < count; ++i) {
+        int next = route[used];
+        destinations[i] = cups[targets[next]];
+        used |= 1 << next;
+    }
+    rect_t prior = empty;
+    for (int i = 0; i < count; ++i) prior = motion_bounds(prior, cup_pong_cup_bounds(cups[sources[i]]));
+
+    uint64_t start = time_us_64();
+    for (int frame = 1; frame <= RERACK_FRAMES; ++frame) {
+        cup_t positions[TOTAL_CUPS];
+        int n = 0;
+        for (int i = 0; i < TOTAL_CUPS; ++i) {
+            if ((mask & display.rack) & (1u << i)) positions[n++] = cups[i];
         }
-
-        ball_visible = 0;
-        cup_alive[hit_index] = 0;
-        cups_left--;
-
-        // Update cached scene, then erase only the hit cup
-        rebuild_background();
-
-        int r = cup_radius(hit_index) + 7;
-
-        present_rect(
-            cup_x[hit_index] - r,
-            cup_y[hit_index] - r,
-            cup_x[hit_index] + r,
-            cup_y[hit_index] + 26
-        );
-
-        draw_score();
-
-        if (cups_left == 0) {
-            show_message("YOU WIN!");
+        int ease = frame * frame * (3 * RERACK_FRAMES - 2 * frame);
+        const int total = RERACK_FRAMES * RERACK_FRAMES * RERACK_FRAMES;
+        rect_t bounds = empty;
+        for (int i = 0; i < count; ++i) {
+            cup_t from = cups[sources[i]], to = destinations[i];
+            cup_t moving = {from.x + (to.x - from.x) * ease / total,
+                            from.y + (to.y - from.y) * ease / total,
+                            ease * 2 < total ? from.radius : to.radius};
+            positions[n++] = moving;
+            bounds = motion_bounds(bounds, cup_pong_cup_bounds(moving));
+        }
+        for (int i = 1; i < n; ++i) {
+            cup_t moving = positions[i];
+            int j = i;
+            while (j > 0 && positions[j - 1].y < moving.y) {
+                positions[j] = positions[j - 1];
+                --j;
+            }
+            positions[j] = moving;
+        }
+        rect_t dirty = motion_bounds(prior, bounds);
+        if (frame == RERACK_FRAMES) {
+            display.rack = mask;
+            cup_pong_paint_table(dirty);
         } else {
-            show_message("NICE SHOT!");
+            cup_pong_paint_rack(dirty, positions, n, (1u << n) - 1);
         }
+        cup_pong_present(dirty);
+        lcd_dma_wait();
+        uint64_t deadline = start + (unsigned)frame * 1000000u / ANIMATION_HZ;
+        if (time_us_64() < deadline) sleep_until(from_us_since_boot(deadline));
+        prior = bounds;
+    }
+}
+
+unsigned cup_pong_display_rack(void) { return display.rack; }
+
+void cup_pong_display_prepare_shot(void) {
+    cup_pong_move_ball((ball_t){BALL_X * SUBPIXEL, BALL_Y * SUBPIXEL, BALL_RADIUS * SUBPIXEL,
+                       (BALL_X + 2) * SUBPIXEL, (BALL_Y + 5) * SUBPIXEL,
+                       (BALL_RADIUS - 1) * SUBPIXEL, 255, 0, 0});
+}
+
+void cup_pong_display_start_power(void) {
+    cup_pong_display_aim(display.aim_x, display.aim_y, true);
+    display.power = 0;
+    display.meter_visible = true;
+    paint_meter(meter.x0, meter.x1);
+    cup_pong_present(meter);
+}
+
+void cup_pong_display_aim(float x, float y, bool active) {
+    if (x == display.aim_x && y == display.aim_y && display.show_arrow == active) return;
+    rect_t previous = cup_pong_arrow_bounds();
+    display.aim_x = x;
+    display.aim_y = y;
+    display.show_arrow = active;
+    display.arrow = cup_pong_make_arrow();
+    cup_pong_present_pair(previous, cup_pong_arrow_bounds());
+}
+
+void cup_pong_display_set_power(int level) {
+    if (!display.meter_visible || level == display.power) return;
+    const int start = meter.x0 + 2, width = meter.x1 - 2 - start;
+    int previous = start + display.power * width / 100;
+    display.power = level;
+    int cursor = start + display.power * width / 100;
+    rect_t old_bounds = {previous - 1, meter.y0 + 1, previous + 1, meter.y1 - 1};
+    rect_t new_bounds = {cursor - 1, meter.y0 + 1, cursor + 1, meter.y1 - 1};
+    paint_meter(old_bounds.x0, old_bounds.x1);
+    paint_meter(new_bounds.x0, new_bounds.x1);
+    cup_pong_present_pair(old_bounds, new_bounds);
+}
+
+static int visible_ball_y(int y) {
+    // Smoothly compress the top of a tall arc to keep the entire disc on the LCD.
+    const int top = (BALL_RADIUS + 1) * SUBPIXEL;
+    const int room = 15 * SUBPIXEL;
+    const int knee = top + room;
+    return y >= knee ? y : top + room * room / (room + knee - y);
+}
+
+static ball_t show_shot_frame(cup_pong_shot_frame_t frame, unsigned elapsed_frames) {
+    int shadow = 0;
+    if (frame.flags & SHOT_TABLE_SHADOW) {
+        // Keep the ball's diameter fixed. Only its shadow fades at the far edge.
+        int fade = clamp(frame.ground_y - TABLE_TOP * SUBPIXEL, 0, 22 * SUBPIXEL);
+        shadow = (BALL_RADIUS - 1) * fade / 22;
+    }
+    unsigned spin = display.theme->basketball ?
+        (elapsed_frames % BASKETBALL_SPIN_FRAMES) * BASKETBALL_SPIN_PHASES / BASKETBALL_SPIN_FRAMES : 0;
+    return (ball_t){frame.x, visible_ball_y(frame.y),
+                    frame.flags & SHOT_VISIBLE ? BALL_RADIUS * SUBPIXEL : 0,
+                    frame.shadow_x, frame.ground_y, shadow, 255, 0, spin};
+}
+
+static unsigned far_miss_fade_start(void) {
+    // Some long rebounds return to the table. Keep them visible for the whole shot.
+    unsigned fade = shot.last_frame;
+    for (unsigned i = 1; i < shot.last_frame; ++i) {
+        cup_pong_shot_frame_t frame = shot.frames[i];
+        if (frame.ground_y >= TABLE_TOP * SUBPIXEL) fade = shot.last_frame;
+        if (fade != shot.last_frame) continue;
+        if (!(frame.flags & SHOT_BELOW_TABLE) || frame.ground_y >= FAR_MISS_DEPTH * SUBPIXEL) continue;
+        int y = frame.y / SUBPIXEL;
+        if (y + BALL_RADIUS >= TABLE_TOP && abs(frame.x / SUBPIXEL - BALL_X) * 256 < cup_pong_table_half_width(y)) fade = i;
+    }
+    return fade;
+}
+
+static ball_t sinking_ball(cup_pong_shot_frame_t entry, unsigned frame) {
+    cup_t cup = cups[display.hit_cup];
+    ball_t next = show_shot_frame(entry, shot.score_frame + frame);
+    float t = (float)frame / SINK_FRAMES;
+    next.x += (int)((cup.x * SUBPIXEL - next.x) * t);
+    next.y += (int)((cup.y * SUBPIXEL - next.y) * t) + (int)(t * BALL_RADIUS * SUBPIXEL);
+    next.opacity = 255 * (SINK_FRAMES - frame) / SINK_FRAMES;
+    next.shadow_radius = 0;
+    return next;
+}
+
+static int16_t between_samples(int16_t from, int16_t to, int offset, int span) {
+    return from + (to - from) * offset / span;
+}
+
+static void pace_long_shot(cup_pong_shot_t *path) {
+    enum { TICKS_PER_FRAME = 256 };
+    // Without a contact, the sample before the final erase is the end of flight.
+    unsigned end = path->first_contact_frame ? path->first_contact_frame : path->last_frame - 1;
+    if (end < 2) return;
+
+    int apex = path->frames[0].y;
+    for (unsigned i = 1; i <= end; ++i) apex = min_int(apex, path->frames[i].y);
+    // The tallest arcs spend the most time in the compressed part of the view.
+    int saving = clamp((16 * SUBPIXEL - apex) * TICKS_PER_FRAME / (86 * SUBPIXEL),
+                       0, TICKS_PER_FRAME * 2 / 5);
+    if (!saving) return;
+
+    uint16_t sample_time[CUP_PONG_SHOT_MAX_FRAMES + 1];
+    sample_time[0] = 0;
+    for (unsigned i = 1; i <= end; ++i) {
+        int y = (path->frames[i - 1].y + path->frames[i].y) / 2;
+        int u = clamp((58 * SUBPIXEL - y) * TICKS_PER_FRAME / (54 * SUBPIXEL), 0, TICKS_PER_FRAME);
+        int weight = u * u * (3 * TICKS_PER_FRAME - 2 * u) / (TICKS_PER_FRAME * TICKS_PER_FRAME);
+        sample_time[i] = sample_time[i - 1] + TICKS_PER_FRAME - saving * weight / TICKS_PER_FRAME;
+    }
+    unsigned paced_end = (sample_time[end] + TICKS_PER_FRAME / 2) / TICKS_PER_FRAME;
+    unsigned removed = end - paced_end;
+    if (!removed) return;
+
+    // Resample the same arc at 60 Hz. Keep the contact and all subsequent samples intact.
+    unsigned next = 1;
+    cup_pong_shot_frame_t from = path->frames[0], to = path->frames[next];
+    for (unsigned i = 1; i < paced_end; ++i) {
+        // Rounding the total duration shifts each sample by at most half a frame.
+        unsigned t = (i * sample_time[end] + paced_end / 2) / paced_end;
+        while (sample_time[next] < t) {
+            from = to;
+            to = path->frames[++next];
+        }
+        int offset = t - sample_time[next - 1];
+        int span = sample_time[next] - sample_time[next - 1];
+        path->frames[i] = (cup_pong_shot_frame_t){
+            between_samples(from.x, to.x, offset, span),
+            between_samples(from.y, to.y, offset, span),
+            between_samples(from.ground_y, to.ground_y, offset, span),
+            between_samples(from.shadow_x, to.shadow_x, offset, span),
+            offset * 2 >= span ? to.flags : from.flags
+        };
+    }
+    memmove(path->frames + paced_end, path->frames + end,
+            (path->last_frame - end + 1) * sizeof(path->frames[0]));
+    path->last_frame -= removed;
+    if (path->first_contact_frame) path->first_contact_frame -= removed;
+    if (path->scored_cup >= 0) path->score_frame -= removed;
+}
+
+void cup_pong_display_launch(void) {
+    rect_t previous = cup_pong_arrow_bounds();
+    display.show_arrow = false;
+    cup_pong_present(previous);
+
+    display.meter_visible = false;
+    cup_pong_paint_table(meter);
+    cup_pong_present(meter);
+
+    cup_pong_compute_shot(&shot, &shot_geometry, display.rack, display.aim_x, display.aim_y, display.power);
+    pace_long_shot(&shot);
+    display.hit_cup = shot.scored_cup;
+    if (display.hit_cup < 0) miss_fade_start = far_miss_fade_start();
+    display.cup_lifting = false;
+    last_frame = 0;
+    launch_us = time_us_64();
+}
+
+uint64_t cup_pong_display_next_frame_us(void) {
+    return launch_us + ((last_frame + 1) * 1000000u + ANIMATION_HZ - 1) / ANIMATION_HZ;
+}
+
+void cup_pong_display_delay_shot(uint64_t delay_us) {
+    launch_us += delay_us;
+}
+
+static cup_t lift_position(cup_t start, unsigned frame) {
+    const int settle_height = CUP_LIFT_HEIGHT - 9;
+    const int pull_distance = 21;
+    if (frame <= CUP_LIFT_FRAMES) {
+        // Ease into the measured peak before dropping a little and holding.
+        int left = CUP_LIFT_FRAMES - (int)frame;
+        start.y -= CUP_LIFT_HEIGHT - CUP_LIFT_HEIGHT * left * left * left /
+                   (CUP_LIFT_FRAMES * CUP_LIFT_FRAMES * CUP_LIFT_FRAMES);
+        return start;
+    }
+    frame -= CUP_LIFT_FRAMES;
+    if (frame <= CUP_SETTLE_FRAMES) {
+        int t = (int)frame;
+        start.y -= CUP_LIFT_HEIGHT - 9 * t * t * (3 * CUP_SETTLE_FRAMES - 2 * t) /
+                   (CUP_SETTLE_FRAMES * CUP_SETTLE_FRAMES * CUP_SETTLE_FRAMES);
+        return start;
+    }
+    start.y -= settle_height;
+    int slide = (int)frame - CUP_SETTLE_FRAMES - CUP_HOLD_FRAMES;
+    if (slide <= 0) return start;
+    if (slide <= CUP_PULL_FRAMES) {
+        start.x -= pull_distance * slide * slide * (3 * CUP_PULL_FRAMES - 2 * slide) /
+                   (CUP_PULL_FRAMES * CUP_PULL_FRAMES * CUP_PULL_FRAMES);
+        return start;
+    }
+    start.x -= pull_distance;
+    slide -= CUP_PULL_FRAMES;
+    int distance = SCREEN_WIDTH + start.radius + 1 - start.x;
+    // A short acceleration out of the pullback leads into a quick right exit.
+    int eased = slide * slide * (2 * CUP_EXIT_FRAMES - slide);
+    start.x += distance * eased / (CUP_EXIT_FRAMES * CUP_EXIT_FRAMES * CUP_EXIT_FRAMES);
+    start.y -= slide / 3;
+    return start;
+}
+
+static cup_pong_shot_result_t animate_scored_cup(unsigned frame) {
+    unsigned lift_frame = frame - shot.score_frame - SINK_FRAMES - SCORE_PAUSE_FRAMES;
+    cup_t start = cups[display.hit_cup];
+    bool new_lift = (display.rack & (1u << display.hit_cup)) != 0;
+    rect_t old = display.cup_lifting ? cup_pong_lifted_cup_bounds(display.lifted_cup) : empty;
+    rect_t old_shadow = display.cup_lifting ? cup_pong_lifted_shadow_bounds(display.lifted_cup) : empty;
+    display.cup_lifting = lift_frame < CUP_ANIMATION_FRAMES;
+    if (display.cup_lifting) display.lifted_cup = lift_position(start, lift_frame);
+    rect_t next = display.cup_lifting ? cup_pong_lifted_cup_bounds(display.lifted_cup) : empty;
+    rect_t moved = motion_bounds(old, next);
+    rect_t next_shadow = display.cup_lifting ? cup_pong_lifted_shadow_bounds(display.lifted_cup) : empty;
+    if (new_lift) {
+        display.rack &= ~(1u << display.hit_cup);
+        rect_t rack_patch = cup_pong_cup_bounds(start);
+        cup_pong_paint_table(rack_patch);
+        moved = motion_bounds(rack_patch, moved);
+    }
+    cup_pong_present_with_shadow(moved, old_shadow, next_shadow);
+    return display.cup_lifting ? CUP_PONG_IN_FLIGHT : CUP_PONG_HIT;
+}
+
+cup_pong_shot_result_t cup_pong_display_advance_shot(void) {
+    unsigned frame = (unsigned)((time_us_64() - launch_us) * ANIMATION_HZ / 1000000u);
+    if (frame == last_frame) return CUP_PONG_IN_FLIGHT;
+    unsigned previous = last_frame;
+    last_frame = frame;
+
+    if (display.hit_cup < 0) {
+        unsigned end = min_int(shot.last_frame, miss_fade_start + MISS_FADE_FRAMES);
+        if (frame >= end) {
+            cup_pong_move_ball((ball_t){0});
+            return CUP_PONG_MISS;
+        }
+        ball_t next = show_shot_frame(shot.frames[frame], frame);
+        // Once an overshoot starts to fade, it can't reappear on the next bounce.
+        if (frame >= miss_fade_start) {
+            next.opacity = 255 * (end - frame) / (end - miss_fade_start);
+            // Let the rack gradually cover the ball where their silhouettes overlap.
+            int depth = FAR_MISS_DEPTH * SUBPIXEL - next.shadow_y;
+            next.depth_coverage = clamp(depth * 255 / (12 * SUBPIXEL), 0, 255);
+            next.shadow_radius = 0;
+        }
+        cup_pong_move_ball(next);
+        return CUP_PONG_IN_FLIGHT;
+    }
+
+    if (frame < shot.score_frame) {
+        cup_pong_move_ball(show_shot_frame(shot.frames[frame], frame));
+    } else if (frame < shot.score_frame + SINK_FRAMES) {
+        cup_pong_move_ball(sinking_ball(shot.frames[shot.score_frame], frame - shot.score_frame));
     } else {
-        sleep_ms(120);
-
-        // Missed ball disappears
-        ball_visible = 0;
-        present_rect(ball_x - 12, ball_y - 12, ball_x + 12, ball_y + 12);
-
-        draw_score();
-
-        if (power_level < 45) {
-            show_message("TOO WEAK!");
-        } else if (power_level > 55) {
-            show_message("TOO STRONG!");
-        } else {
-            show_message("MISSED!");
-        }
+        cup_pong_move_ball((ball_t){0});
     }
-
-    // Put a new ball at the bottom without clearing the LCD
-    ball_x = BALL_START_X;
-    ball_y = BALL_START_Y;
-    ball_radius = BALL_RADIUS;
-    ball_visible = 1;
-
-    present_rect(ball_x - 12, ball_y - 12, ball_x + 12, ball_y + 12);
-
-    sleep_ms(550);
-
-    if (cups_left > 0) {
-        show_message(NULL);
-
-        aim_visible = 1;
-        present_rect(aim_x - 9, aim_y - 9, aim_x + 9, aim_y + 9);
+    if (previous < shot.score_frame && frame >= shot.score_frame) {
+        return CUP_PONG_SCORED;
     }
-
-    return hit_index >= 0;
-}
-
-int cup_pong_display_cups_left(void) {
-    return cups_left;
-}
-
-void cup_pong_display_reset(void) {
-    cup_pong_display_init();
+    if (frame >= shot.score_frame + SINK_FRAMES + SCORE_PAUSE_FRAMES)
+        return animate_scored_cup(frame);
+    return CUP_PONG_IN_FLIGHT;
 }

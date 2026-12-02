@@ -16,7 +16,6 @@ typedef struct { uint16_t freq; uint16_t ms; } note_t;
 #define NOTE_END {0, 0}
 #define REST 0
 
-#define G3 196
 #define C4 262
 #define E4 330
 #define G4 392
@@ -53,7 +52,8 @@ static const sfx_def_t sfx_table[SFX_COUNT] = {
 
 /* ---- State shared between main code and the timer ISR ---- */
 static uint slice_num;
-static uint8_t volume = 50;                       /* 0-100 */
+static volatile uint8_t volume = 50;              /* 0-100, shared with the timer ISR */
+static volatile bool muted;
 static repeating_timer_t tick_timer;
 
 static const note_t * volatile cur_notes = NULL;
@@ -62,26 +62,37 @@ static volatile uint16_t ms_left = 0;
 static volatile uint8_t  cur_priority = 0;
 static volatile bool     playing = false;
 
-/* Output a square wave at 'freq' Hz (0 = silence). */
+static uint16_t tone_frequency;
+static uint32_t tone_period;
+static uint16_t output_level;
+
+/* Output a pulse wave (0 Hz = silence). Configure pitch only on note changes. */
 static void set_tone(uint16_t freq)
 {
-    if (freq == 0 || volume == 0) {
-        pwm_set_gpio_level(AUDIO_PIN, 0);
+    if (freq == 0 || volume == 0 || muted) {
+        tone_frequency = 0;
+        if (output_level) pwm_set_gpio_level(AUDIO_PIN, 0);
+        output_level = 0;
         return;
     }
-    uint32_t clk = clock_get_hz(clk_sys);
-
-    /* Fractional divider so the 16-bit counter can reach low frequencies */
-    float div = (float)clk / ((float)freq * 65536.0f);
-    if (div < 1.0f) div = 1.0f;
-
-    uint32_t wrap = (uint32_t)((float)clk / (div * (float)freq)) - 1;
-    if (wrap > 65535) wrap = 65535;
-
-    pwm_set_clkdiv(slice_num, div);
-    pwm_set_wrap(slice_num, (uint16_t)wrap);
-    /* 50% duty is loudest, so map volume 0-100 to duty 0-50% */
-    pwm_set_gpio_level(AUDIO_PIN, (uint16_t)((wrap * volume) / 200));
+    if (freq != tone_frequency) {
+        uint32_t clk = clock_get_hz(clk_sys);
+        // Account for the PWM divider's 1/16 steps to keep notes in tune.
+        uint32_t div16 = (clk / freq + 4095u) / 4096u;
+        if (div16 < 16u) div16 = 16u;
+        if (div16 > 4095u) div16 = 4095u;
+        uint32_t divisor = div16 * freq;
+        tone_period = (uint32_t)(((uint64_t)clk * 16u + divisor / 2u) / divisor);
+        if (tone_period > 65536u) tone_period = 65536u;
+        if (tone_period < 2u) tone_period = 2u;
+        pwm_set_clkdiv(slice_num, div16 / 16.0f);
+        pwm_set_wrap(slice_num, (uint16_t)(tone_period - 1u));
+        tone_frequency = freq;
+    }
+    // Map volume 0-100 to the effects' 0-50% duty range.
+    uint16_t level = (uint16_t)(tone_period * volume / 200u);
+    if (level != output_level) pwm_set_gpio_level(AUDIO_PIN, level);
+    output_level = level;
 }
 
 static void start_note(void)
@@ -91,11 +102,17 @@ static void start_note(void)
     set_tone(n.freq);
 }
 
+static void refresh_output(void)
+{
+    if (playing) set_tone(cur_notes[cur_idx].freq);
+    else set_tone(0);
+}
+
 /* 1 ms tick, runs in interrupt context */
 static bool tick_cb(repeating_timer_t *t)
 {
     (void)t;
-    if (!playing) return true;
+    if (!playing || muted) return true;
 
     if (ms_left > 1) {
         ms_left--;
@@ -103,9 +120,9 @@ static bool tick_cb(repeating_timer_t *t)
     }
 
     cur_idx++;
-    if (cur_notes[cur_idx].ms == 0) {             /* reached NOTE_END */
+    if (cur_notes[cur_idx].ms == 0) {
         playing = false;
-        set_tone(0);
+        refresh_output();
     } else {
         start_note();
     }
@@ -118,6 +135,10 @@ void sound_init(void)
     slice_num = pwm_gpio_to_slice_num(AUDIO_PIN);
     pwm_set_enabled(slice_num, true);
     pwm_set_gpio_level(AUDIO_PIN, 0);
+    output_level = 0;
+    tone_frequency = 0;
+    playing = false;
+    muted = false;
 
     /* Negative delay = fixed 1 ms period measured between callback starts */
     add_repeating_timer_ms(-1, tick_cb, NULL, &tick_timer);
@@ -131,7 +152,7 @@ void sound_play(sfx_id_t id)
      * so this is also safe when called from another interrupt handler. */
     uint32_t irq = save_and_disable_interrupts();
 
-    if (playing && sfx_table[id].priority < cur_priority) {
+    if (muted || (playing && sfx_table[id].priority < cur_priority)) {
         restore_interrupts(irq);                   /* current sound matters more */
         return;
     }
@@ -152,12 +173,26 @@ void sound_stop(void)
     restore_interrupts(irq);
 }
 
+void sound_set_muted(bool value)
+{
+    uint32_t irq = save_and_disable_interrupts();
+    muted = value;
+    if (muted) {
+        playing = false;
+    }
+    refresh_output();
+    restore_interrupts(irq);
+}
+
 void sound_set_volume(uint8_t percent)
 {
+    uint32_t irq = save_and_disable_interrupts();
     volume = percent > 100 ? 100 : percent;
+    refresh_output();
+    restore_interrupts(irq);
 }
 
 bool sound_is_playing(void)
 {
-    return playing;
+    return !muted && playing;
 }

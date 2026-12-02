@@ -10,8 +10,6 @@
 #include "lcd.h"
 #include "lcd_spi.h"
 
-void nano_wait(int t);
-
 lcd_dev_t lcddev;
 
 spi_inst_t *SPI = spi0;
@@ -21,8 +19,6 @@ spi_inst_t *SPI = spi0;
 #define RESET_NUM PIN_nRESET
 
 #define CS_BIT  (1<<CS_NUM)
-#define RESET_BIT (1<<RESET_NUM)
-#define DC_BIT (1<<DC_NUM)
 
 #define CS_HIGH  do { gpio_put(CS_NUM, 1); } while(0)
 #define CS_LOW   do { gpio_put(CS_NUM, 0); } while(0)
@@ -111,7 +107,6 @@ void LCD_WriteData16_Prepare()
     // Set to data mode
     lcddev.reg_select(0);
     spi_set_format(SPI, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
-    // SPI->CR2 |= SPI_CR2_DS;
 }
 
 // Write 16-bit data
@@ -555,7 +550,8 @@ void LCD_DrawFillTriangle(u16 x0,u16 y0, u16 x1,u16 y1, u16 x2,u16 y2, u16 c)
             b = x2;
     }
         _LCD_Fill(a,y0,b,y0,c);
-    return;
+        lcddev.select(0);
+        return;
     }
     dx01 = x1 - x0;
     dy01 = y1 - y0;
@@ -806,6 +802,13 @@ const unsigned char asc2_1608[95][16]={
 // size is the height of the character (either 12 or 16)
 // When mode is set, the background will be transparent.
 //===========================================================================
+uint8_t lcd_glyph_row_8x16(char character, int row)
+{
+    unsigned index = (unsigned char)character;
+    if (index < ' ' || index > '~' || row < 0 || row >= 16) return 0;
+    return asc2_1608[index - ' '][row];
+}
+
 void _LCD_DrawChar(u16 x,u16 y,u16 fc, u16 bc, char num, u8 size, u8 mode)
 {
     u8 temp;
@@ -866,7 +869,7 @@ void LCD_DrawString(u16 x,u16 y, u16 fc, u16 bg, const char *p, u8 size, u8 mode
     while((*p<='~')&&(*p>=' '))
     {
         if(x>(lcddev.width-1)||y>(lcddev.height-1))
-        return;
+            break;
         _LCD_DrawChar(x,y,fc,bg,*p,size,mode);
         x+=size/2;
         p++;
